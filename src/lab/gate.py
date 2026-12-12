@@ -59,5 +59,60 @@ def decide(baseline: dict, candidate: dict, policy: dict) -> dict:
     Lưu ý: "score_drop" so với baseline chứ không so với một ngưỡng tuyệt đối, để bắt được trường hợp
     "tụt vài điểm nhưng vẫn trên ngưỡng" (slide §3, eval gate trong thực tế).
     """
-    # TODO CP3: hoàn thành hàm này. Dùng hàm check() ở trên để tạo từng check.
-    raise NotImplementedError("TODO CP3: decide")
+    import math
+    from numbers import Real
+
+    reasons = []
+    evidence_ok = True
+    for label, metrics in (("baseline", baseline), ("candidate", candidate)):
+        if not isinstance(metrics, dict):
+            reasons.append(f"{label}: metrics phải là một object.")
+            evidence_ok = False
+            continue
+        for key in REQUIRED_METRICS:
+            value = metrics.get(key)
+            if key not in metrics or value is None:
+                reasons.append(f"{label}: thiếu metric '{key}'.")
+                evidence_ok = False
+            elif isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value):
+                reasons.append(f"{label}: metric '{key}' không phải số hữu hạn hợp lệ.")
+                evidence_ok = False
+        if isinstance(metrics.get("n"), Real) and not isinstance(metrics.get("n"), bool):
+            if metrics["n"] < policy["min_samples"]:
+                reasons.append(f"{label}: n={metrics['n']} < min_samples={policy['min_samples']}.")
+                evidence_ok = False
+        coverage = metrics.get("judge_coverage")
+        if isinstance(coverage, Real) and not isinstance(coverage, bool):
+            if coverage < policy["min_judge_coverage"]:
+                reasons.append(
+                    f"{label}: judge_coverage={coverage} < min_judge_coverage={policy['min_judge_coverage']}."
+                )
+                evidence_ok = False
+
+    for key in ("p95_latency_ms", "cost_per_item_usd"):
+        value = baseline.get(key) if isinstance(baseline, dict) else None
+        if isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value) and value <= 0:
+            reasons.append(f"baseline: '{key}' phải > 0 để tính tỉ lệ, nhận được {value}.")
+            evidence_ok = False
+
+    result = {"decision": "INCONCLUSIVE" if not evidence_ok else None,
+              "policy_version": policy["policy_version"], "checks": [], "reasons": reasons}
+    if not evidence_ok:
+        return result
+
+    absolute = policy["absolute"]
+    relative = policy["relative"]
+    checks = [
+        check("json_valid_rate", candidate["json_valid_rate"], ">=", absolute["json_valid_rate_min"]),
+        check("tool_error_rate", candidate["tool_error_rate"], "<=", absolute["tool_error_rate_max"]),
+        check("score_drop", baseline["score"] - candidate["score"], "<=", relative["score_drop_max"]),
+        check("p95_latency_ratio", candidate["p95_latency_ms"] / baseline["p95_latency_ms"], "<=",
+              relative["p95_latency_ratio_max"]),
+        check("cost_ratio", candidate["cost_per_item_usd"] / baseline["cost_per_item_usd"], "<=",
+              relative["cost_ratio_max"]),
+    ]
+    failed = [c for c in checks if not c["ok"]]
+    for c in failed:
+        reasons.append(f"{c['name']}: {c['value']} {c['op']} {c['threshold']} không đạt.")
+    result.update({"decision": "FAIL" if failed else "PASS", "checks": checks})
+    return result
